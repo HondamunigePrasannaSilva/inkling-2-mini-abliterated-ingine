@@ -36,4 +36,11 @@ void moe_down(const __nv_bfloat16* act, int M, const int* idx, const float* wts,
 void dequant_experts(const void* codes, const void* scales, const float* factor, const std::int32_t* experts, int n,
                      int rows, int cols, Format fmt, __nv_bfloat16* out, cudaStream_t stream);
 
+// mxfp8_to_nvfp4: re-encodes n experts of one MXFP8 weight (codes e4m3 [n, rows, cols], E8M0 scales
+// [n, rows, cols/32]) as NVFP4 (out_codes u8 [n, rows, cols/2], out_scales e4m3 [n, rows, cols/16],
+// out_factor fp32 [n] = amax / 2688), each block scale picked by least squared error (requant.cu).
+// amax: fp32 [n] device scratch. Load-time only (not graph-captured).
+void mxfp8_to_nvfp4(const void* codes, const void* scales, int n, int rows, int cols, void* out_codes,
+                    void* out_scales, float* out_factor, float* amax, cudaStream_t stream);
+
 }  // namespace ingine::kernels::moe

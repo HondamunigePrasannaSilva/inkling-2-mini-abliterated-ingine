@@ -132,6 +132,7 @@ ingine-serve · inkling-2-mini · ready in 8.3 s
 | `--max-ctx N` | 65,536 | tokens the full-attention caches hold (`start.sh`: 512,000) |
 | `--kv-cache F` | int8 below compute capability 8.9 (3090), fp8 from 8.9 (4090, 5090) | full-attention cache format: `int8` (8.13 bits per value), `fp8` (8), `k8v4` (6.06), `fp4` (4.5), `int4` (4.06), `bf16` (exact, 16). `--kv-fp8` = `--kv-cache fp8` |
 | `--dense F` | bf16 | dense weights (projections, wo, head): `bf16` (the checkpoint), `int8` or `fp8` (one byte plus a scale per row, quantized at load, about 1 GB less). `--dense-fp8` = `--dense fp8` |
+| `--experts F` | checkpoint | routed experts: `checkpoint` (NVFP4 in layers 0–19, MXFP8 in 20–23) or `nvfp4` (layers 20–23 re-encoded as NVFP4 at load, 1.9 GB less, lossy; for 16 GB cards) |
 | `--spec`, `--spec-threshold X` | off, 0.8 | DSpark speculative decoding: a drafter proposes up to 7 tokens and the model checks them all, so the output does not change |
 | `--prefill-chunk N` | 3072 | prompt tokens per prefill step; each 1,024 tokens of chunk need about 0.37 GB |
 | `--embed-host` | off | keep the embedding table (0.86 GiB) in pinned host RAM |
@@ -213,7 +214,48 @@ The default path (BF16, no new flags) also passes the repo's golden test unchang
 
 **More context:** `--kv-cache int4` (4.06 bits per value) holds 786,432 tokens on the 3090 and 770,048 on the 4090, with INT8 weights.
 
-These GPUs have no thread-block clusters and no FP4 convert, and the 3090 has no FP8 convert either, so they take their own kernel paths:
+## 16 GB RTX 40 series (RTX 4070 Ti Super)
+
+The checkpoint's weights are about 20 GB: NVFP4 experts in layers 0–19 (0.57 GB per layer) and MXFP8 experts in
+layers 20–23 (1.06 GB per layer). On a 16 GB card, `--experts nvfp4` re-encodes those four MXFP8 layers as NVFP4
+while loading, on the GPU, 16 experts at a time. Each 16-value block gets the E4M3 scale with the smallest squared
+error among the five nearest the nominal one: 8 % less error than plain rounding. Together with INT8 dense weights,
+the embedding table in host RAM and no image tower, the model then takes 16.4 GB. Build and start as for the 24 GB
+cards; `start.sh` sees the 16 GB and picks this profile:
+
+```bash
+cd native && cmake --preset ampere && cmake --build --preset ampere && cd ..
+./start.sh models/Inkling-2-Mini --ablation models/Inkling-2-Mini/inkling-2-mini-abliterated.safetensors
+# or, with the ingine command (it uses the build-ampere server and start.sh when there is no installer build):
+ingine start        # SPEC=0 ingine start: no drafter, 77,824 tokens
+```
+
+```
+ingine-serve · inkling-2-mini-abliterated · ready in 7.7 s
+  gpu       NVIDIA GeForce RTX 4070 Ti SUPER (sm_89, 16.7 GB)
+  weights   int8 dense · NVFP4 experts in every layer
+  context   36,864 tokens · KV k8v4 0.5 GB · prefill chunk 1024
+  drafter   DSpark, threshold 0.8
+  parking   8.1 GB host RAM · 11 conversations at full context
+  memory    16.7 GB of 16.7 GB in use
+```
+
+| profile (all: INT8 dense, NVFP4 experts, k8v4 KV, chunk 1024) | context | decode chat / code | prefill 32K |
+|---|---:|---:|---:|
+| with the DSpark drafter (default) | 36,864 | **238.5 / 212.3** tokens/s | 4,408 tokens/s |
+| without (`SPEC=0`) | 77,824 | 128.5 / 128.5 tokens/s | 4,420 tokens/s |
+
+Measured with `ingine-bench` (greedy, 512 tokens, 3 runs) on an RTX 4070 Ti Super at its stock 285 W, no desktop on
+the GPU. The limits were found with full-length prompts: 38,912 tokens fit with the drafter and 40,960 do not; 81,920
+fit without it and 98,304 do not. Prefill chunk 2048 does not fit beside the drafter at any useful context.
+
+**Closeness:** the golden test (`ingine-validate --dense int8 --embed-host --experts nvfp4`) passes: 330 stages, top-1
+0.964, mean KL 5.9e-3 (limits 0.950 and 1e-2). Layers 20–23 were trained in MXFP8, so their re-encoding is a real
+loss, unlike layers 0–19. The checkpoint's experts do not fit on 16 GB beside INT8 dense weights, so this card cannot
+compare the two directly.
+
+The 24 GB cards and the RTX 4070 Ti Super have no thread-block clusters and no FP4 convert, and the 3090 has no FP8
+convert either, so they take their own kernel paths:
 - exact decoders;
 - a cooperative exchange for the router and message gates;
 - one-wave attention;

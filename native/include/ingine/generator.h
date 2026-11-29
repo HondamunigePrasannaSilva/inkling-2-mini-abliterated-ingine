@@ -140,6 +140,9 @@ struct RuntimeOptions {
   // [Agent] Keep the BF16 embedding table (0.86 GiB) in pinned host memory that the GPU reads over PCIe. A step reads
   // only its 1-8 token rows (4.6 KB each), so it costs about a microsecond and frees the memory for context on 24 GB.
   bool embed_host = false;
+  // [Agent] Re-encode the MXFP8 experts of layers 20-23 as NVFP4 at load, like layers 0-19 (1.9 GB less; lossy:
+  // those layers were trained in MXFP8). With INT8 dense weights it fits the model on a 16 GB card.
+  bool experts_nvfp4 = false;
   float spec_threshold = 0.8f;
   // Conversation parking: pinned host memory (MiB) for the checkpoints and full-attention rows of conversations
   // displaced by another one, least recently used evicted; 0 disables; negative: max(two conversations at max_ctx,

@@ -11,6 +11,7 @@
 #include "core/device.h"
 #include "core/safetensors.h"
 #include "kernels/dense/dense.h"
+#include "kernels/moe/moe.h"
 
 #include <nlohmann/json.hpp>
 
@@ -173,7 +174,36 @@ Dense row_view(const Dense& d, int begin, int end) {
   return v;
 }
 
-Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, DenseFormat dense) {
+// [Agent] One MXFP8 expert weight ([128, rows, cols]) re-encoded as NVFP4 into new heap memory, REQUANT_SLICE
+// experts at a time: the MXFP8 staging is 90 MB instead of the layer's 1 GB, so the load peaks just above the
+// resident weights. Each upload of the next slice waits for the kernel queued on the stream before it.
+inline constexpr int REQUANT_SLICE = 16;
+
+void requant_experts(Loader& ld, const std::string& name, int rows, int cols, Tensor& codes, Tensor& scales,
+                     Tensor& factor) {
+  const SafetensorsModel& m = ld.model();
+  const std::string cn = name + "_weight", sn = name + "_weight_scale";
+  if (m.at(cn)->numel() != std::int64_t(EXPERTS) * rows * cols || m.at(sn)->numel() != std::int64_t(EXPERTS) * rows * cols / 32)
+    throw std::runtime_error("weights: " + cn + " has an unexpected shape");
+  const std::size_t per_codes = std::size_t(rows) * cols, per_scales = per_codes / 32;
+  codes = rm(ld.heap.alloc(EXPERTS * per_codes / 2), DType::U8, {EXPERTS, rows, cols / 2});
+  scales = rm(ld.heap.alloc(EXPERTS * per_codes / 16), DType::FP8_E4M3FN, {EXPERTS, rows, cols / 16});
+  factor = rm(ld.heap.alloc(EXPERTS * 4), DType::FP32, {EXPERTS});
+  DeviceBuffer src_codes(REQUANT_SLICE * per_codes), src_scales(REQUANT_SLICE * per_scales), amax(REQUANT_SLICE * 4);
+  for (int e0 = 0; e0 < EXPERTS; e0 += REQUANT_SLICE) {
+    const int n = std::min(REQUANT_SLICE, EXPERTS - e0);
+    ld.queue(cn, src_codes.p, n, e0);
+    ld.queue(sn, src_scales.p, n, e0);
+    ld.flush();
+    kernels::moe::mxfp8_to_nvfp4(src_codes.p, src_scales.p, n, rows, cols,
+                                 static_cast<std::uint8_t*>(codes.data) + e0 * per_codes / 2,
+                                 static_cast<std::uint8_t*>(scales.data) + e0 * per_codes / 16,
+                                 static_cast<float*>(factor.data) + e0, static_cast<float*>(amax.p), ld.stream());
+  }
+  CUDA_CHECK(cudaStreamSynchronize(ld.stream()));  // before the staging is freed
+}
+
+Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, DenseFormat dense, bool experts_nvfp4) {
   const bool quant = dense != DenseFormat::bf16;
   const SafetensorsModel& m = ld.model();
   const std::string p = "model.llm.layers." + std::to_string(l) + ".";
@@ -286,19 +316,25 @@ Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, DenseFormat dense) {
     layer.mlp_gate_down = at(layer.mlp1_gate_down, 0, GATE_RANK, D2);
   }
 
-  // routed experts in checkpoint encoding
+  // routed experts in checkpoint encoding (MXFP8 re-encoded as NVFP4 below when experts_nvfp4)
   const std::string e = p + "mlp.experts.";
   Experts& ex = layer.experts;
   ex.fmt = fmt;
-  ex.w13 = ld.raw(e + "w13_weight");
-  ex.w13_scale = ld.raw(e + "w13_weight_scale");
-  ex.w2 = ld.raw(e + "w2_weight");
-  ex.w2_scale = ld.raw(e + "w2_weight_scale");
   const bool nv = fmt == ExpertFormat::NVFP4;
   const std::string want_codes = nv ? "U8" : "F8_E4M3", want_scales = nv ? "F8_E4M3" : "U8";
   if (m.at(e + "w13_weight")->dtype != want_codes || m.at(e + "w13_weight_scale")->dtype != want_scales ||
       m.at(e + "w2_weight")->dtype != want_codes || m.at(e + "w2_weight_scale")->dtype != want_scales)
     throw std::runtime_error("weights: layer " + std::to_string(l) + " experts do not match their format");
+  if (!nv && experts_nvfp4) {
+    requant_experts(ld, e + "w13", 2 * INTER, H, ex.w13, ex.w13_scale, ex.w13_factor);
+    requant_experts(ld, e + "w2", H, INTER, ex.w2, ex.w2_scale, ex.w2_factor);
+    ex.fmt = ExpertFormat::NVFP4;
+  } else {
+    ex.w13 = ld.raw(e + "w13_weight");
+    ex.w13_scale = ld.raw(e + "w13_weight_scale");
+    ex.w2 = ld.raw(e + "w2_weight");
+    ex.w2_scale = ld.raw(e + "w2_weight_scale");
+  }
   if (nv) {
     for (const char* w : {"w13", "w2"}) {
       const std::vector<float> amax = host_f32(m, e + w + "_weight_amax");
@@ -328,7 +364,8 @@ Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, DenseFormat dense) {
 
 }  // namespace
 
-Weights load_weights(const fs::path& model_dir, DenseFormat dense, bool embed_host, cudaStream_t stream) {
+Weights load_weights(const fs::path& model_dir, DenseFormat dense, bool embed_host, bool experts_nvfp4,
+                     cudaStream_t stream) {
   const SafetensorsModel m(model_dir);
   DeviceUploader up;
   Weights w;
@@ -336,7 +373,10 @@ Weights load_weights(const fs::path& model_dir, DenseFormat dense, bool embed_ho
   w.expert_formats = expert_formats(model_dir);
   Loader ld(m, up, stream, w.heap);
   const int H = HIDDEN;
-  for (int l = 0; l < LAYERS; ++l) w.layers.push_back(load_layer_into(ld, l, w.expert_formats[l], dense));
+  for (int l = 0; l < LAYERS; ++l) {
+    w.layers.push_back(load_layer_into(ld, l, w.expert_formats[l], dense, experts_nvfp4));
+    w.expert_formats[l] = w.layers.back().experts.fmt;
+  }
 
   // message_queries [12, 4, H] = cat([queries[:, :1], kv_queries, queries[:, 1:]], dim=1) with queries and
   // kv_queries [24, H] unflattened to [12, 2, H]
@@ -392,12 +432,13 @@ Weights load_weights(const fs::path& model_dir, DenseFormat dense, bool embed_ho
   return w;
 }
 
-Layer load_layer(const fs::path& model_dir, int l, DenseFormat dense, cudaStream_t stream, DeviceHeap& heap) {
+Layer load_layer(const fs::path& model_dir, int l, DenseFormat dense, cudaStream_t stream, DeviceHeap& heap,
+                 bool experts_nvfp4) {
   if (l < 0 || l >= LAYERS) throw std::invalid_argument("load_layer: layer out of range");
   const SafetensorsModel m(model_dir);
   DeviceUploader up;
   Loader ld(m, up, stream, heap);
-  Layer layer = load_layer_into(ld, l, expert_formats(model_dir)[l], dense);
+  Layer layer = load_layer_into(ld, l, expert_formats(model_dir)[l], dense, experts_nvfp4);
   CUDA_CHECK(cudaStreamSynchronize(stream));
   return layer;
 }

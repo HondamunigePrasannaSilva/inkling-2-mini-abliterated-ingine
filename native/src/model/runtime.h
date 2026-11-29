@@ -37,10 +37,12 @@ namespace ingine::model {
 
 // ---- loading (weights.load + FastDecoder._concat_projections/_stack_layer_params/_fp8_dense,
 // model.Ablation.load/none, model.State)
-Weights load_weights(const std::filesystem::path& model_dir, DenseFormat dense, bool embed_host, cudaStream_t stream);
+// experts_nvfp4: re-encode the MXFP8 experts (layers 20-23) as NVFP4 at load (1.9 GB less, lossy).
+Weights load_weights(const std::filesystem::path& model_dir, DenseFormat dense, bool embed_host, bool experts_nvfp4,
+                     cudaStream_t stream);
 // One layer as weights.load_layer (+ the decoder's derived tensors), for kernel tests; owns its memory.
 Layer load_layer(const std::filesystem::path& model_dir, int l, DenseFormat dense, cudaStream_t stream,
-                 DeviceHeap& heap);
+                 DeviceHeap& heap, bool experts_nvfp4 = false);
 Ablation load_ablation(const std::filesystem::path& path);  // empty path: Ablation.none()
 State make_state(int max_ctx, KvFormat kv);
 Buffers make_buffers(int m);

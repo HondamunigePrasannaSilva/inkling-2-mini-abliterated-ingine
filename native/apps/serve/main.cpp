@@ -70,6 +70,7 @@ int main(int argc, char** argv) {
   int port = 8003, max_ctx = 65536, max_queue = 4, max_model_len = 0, park_host_mb = -1, prefill_chunk = 3072;
   bool engine = false, fake = false, dense_fp8 = false, kv_fp8 = false, spec = false, no_vision = false;
   bool embed_host = false;
+  std::string experts = "checkpoint";
   std::string dense = "bf16";
   std::string kv_cache;
   int image_max_tokens = 4096, max_images = 16, max_image_tokens = 32768;
@@ -93,6 +94,10 @@ int main(int argc, char** argv) {
             "with a scale per row (about 1 GB less memory, lossy)",
             &dense, {"bf16", "fp8", "int8"});
   ap.flag("--dense-fp8", "same as --dense fp8", &dense_fp8);
+  ap.option("--experts", "{checkpoint,nvfp4}",
+            "routed experts: checkpoint (default: NVFP4 in layers 0-19, MXFP8 in 20-23) or nvfp4 (layers 20-23 "
+            "re-encoded as NVFP4 at load: 1.9 GB less, lossy; for 16 GB cards)",
+            &experts, {"checkpoint", "nvfp4"});
   ap.exclusive({"--dense", "--dense-fp8"}, false);
   ap.flag("--spec", "DSpark speculative decoding (mtp.safetensors drafter)", &spec);
   ap.flag("--kv-fp8", "same as --kv-cache fp8", &kv_fp8);
@@ -168,6 +173,7 @@ int main(int argc, char** argv) {
       options.vision = !no_vision;
       options.prefill_chunk = prefill_chunk;
       options.embed_host = embed_host;
+      options.experts_nvfp4 = experts == "nvfp4";
       generator = ingine::model::make_generator(options);
 #else
       log.critical("--engine: this ingine-serve was built without ingine_model (src/model)");

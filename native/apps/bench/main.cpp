@@ -138,7 +138,9 @@ std::string default_model_dir() {
 int main(int argc, char** argv) {
   std::string model_dir = default_model_dir(), backend = "fast", ablation, effort = "low", forced, forced_trace;
   int max_ctx = 32768, tokens = 512, runs = 3, long_prompt = 0, forced_items = 0, forced_skip = 0, forced_free = -1;
-  bool dense_fp8 = false, kv_fp8 = false, spec = false;
+  bool dense_fp8 = false, kv_fp8 = false, spec = false, embed_host = false;
+  std::string experts = "checkpoint";
+  int prefill_chunk = 0;
   std::string dense = "bf16";
   std::string kv_cache;
   double spec_threshold = 0.8, temperature = 0.0;
@@ -156,6 +158,10 @@ int main(int argc, char** argv) {
             {"bf16", "fp8", "int8"});
   ap.flag("--dense-fp8", "same as --dense fp8", &dense_fp8);
   ap.exclusive({"--dense", "--dense-fp8"}, false);
+  ap.option("--experts", "{checkpoint,nvfp4}", "routed experts: checkpoint or nvfp4 (layers 20-23 re-encoded)", &experts,
+            {"checkpoint", "nvfp4"});
+  ap.flag("--embed-host", "embedding table in pinned host memory", &embed_host);
+  ap.option("--prefill-chunk", "", "prompt tokens per prefill step (default: the runtime's)", &prefill_chunk);
   ap.flag("--kv-fp8", "same as --kv-cache fp8", &kv_fp8);
   ap.option("--kv-cache", "{bf16,fp8,int8,k8v4,int4,fp4}", ingine::model::KV_CACHE_HELP,
             &kv_cache, {"bf16", "fp8", "int8", "k8v4", "int4", "fp4"});
@@ -187,6 +193,9 @@ int main(int argc, char** argv) {
     options.kv = ingine::model::kv_cache_option(kv_fp8 ? "fp8" : kv_cache);
     options.spec = spec;
     options.spec_threshold = float(spec_threshold);
+    options.experts_nvfp4 = experts == "nvfp4";
+    options.embed_host = embed_host;
+    if (prefill_chunk > 0) options.prefill_chunk = prefill_chunk;
     auto gen = ingine::model::make_generator(options);
     const double load_s = std::chrono::duration<double>(Clock::now() - t0).count();
     size_t free1 = 0;

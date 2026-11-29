@@ -66,7 +66,8 @@ class EngineGenerator final : public Generator {
     CUDA_CHECK(cudaMemGetInfo(&free, &total));
     return {
         {"gpu", std::string(p.name) + " (sm_" + std::to_string(p.major * 10 + p.minor) + ", " + gb(total) + ")"},
-        {"weights", std::string(to_string(options_.dense)) + " dense"},
+        {"weights", std::string(to_string(options_.dense)) + " dense" +
+                        (options_.experts_nvfp4 ? " · NVFP4 experts in every layer" : "")},
         {"context", thousands(options_.max_ctx) + " tokens · KV " + to_string(options_.kv) + " " +
                         gb(rt_.full_rows_bytes(options_.max_ctx)) + " · prefill chunk " + std::to_string(options_.prefill_chunk)},
         {"drafter", drafter_ ? "DSpark, threshold " + trimmed(options_.spec_threshold) : "off"},

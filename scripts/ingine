@@ -37,9 +37,11 @@ Settings: environment variables, or shell assignments in $CONFIG (the environmen
   INGINE_ABLATION       ablation file (default <model folder>/inkling-2-mini-abliterated.safetensors, downloaded
                         with the model); set it empty (INGINE_ABLATION=) to serve the original model as inkling-2-mini
   HOST, PORT            bind address (default 127.0.0.1, 8003)
-  INGINE_CTX            context length in tokens (default 262144)
+  INGINE_CTX            context length in tokens (default 262144; with the build-ampere server: start.sh's
+                        default for the GPU, e.g. 36864 on a 16 GB card)
   INGINE_EXTRA_ARGS     extra server flags, split on whitespace (e.g. "--spec-threshold 0.7")
   INGINE_START_TIMEOUT  seconds start waits for /health (default 300)
+  SPEC                  0 turns the drafter off (build-ampere server only; a 16 GB card then holds 77,824 tokens)
 Relative paths are relative to \$ROOT ($ROOT).
 Profile: \$ROOT/runtime-manifest.json "serving" (FP8 dense weights, FP8 KV cache, speculative decoding), as
 written by the installer to \$ROOT/native/build-install/profile.env next to the server binary.
@@ -73,7 +75,7 @@ case "${1:-help}" in
 esac
 
 # ---- settings: config file, then the environment on top ----------------------------------------------
-VARS=(INGINE_MODEL_DIR INGINE_ABLATION HOST PORT INGINE_CTX INGINE_EXTRA_ARGS INGINE_START_TIMEOUT)
+VARS=(INGINE_MODEL_DIR INGINE_ABLATION HOST PORT INGINE_CTX INGINE_EXTRA_ARGS INGINE_START_TIMEOUT SPEC)
 declare -A explicit=()
 for name in "${VARS[@]}"; do
   if [[ -v $name ]]; then explicit[$name]="${!name}"; fi
@@ -87,12 +89,23 @@ fi
 for name in "${!explicit[@]}"; do printf -v "$name" '%s' "${explicit[$name]}"; done
 
 # The serving profile (runtime-manifest.json "serving"), written by the installer with the server binary.
-[[ -x "$SERVER" && -r "$PROFILE" ]] \
-  || die "ingine is not installed (no server build in $BUILD). Run: bash $ROOT/setup.sh and choose 1 (install everything)."
 profile_host='' profile_port='' profile_max_ctx='' profile_model_id='' profile_ablation='' profile_directory=''
 profile_flags=() profile_required=()
-# shellcheck source=/dev/null
-source "$PROFILE"
+AMPERE=0
+if [[ -x "$SERVER" && -r "$PROFILE" ]]; then
+  # shellcheck source=/dev/null
+  source "$PROFILE"
+elif [[ -x "$ROOT/native/build-ampere/apps/serve/ingine-serve" ]]; then
+  # [Agent] RTX 3090 / 4090 / 16 GB RTX 40 cards, built by hand (cmake --preset ampere): start.sh picks the profile
+  # and the context from the GPU; INGINE_CTX, when set, overrides that context.
+  AMPERE=1
+  profile_host=127.0.0.1 profile_port=8003 profile_model_id=inkling-2-mini-abliterated
+  profile_ablation=inkling-2-mini-abliterated.safetensors profile_directory=Inkling-2-Mini
+  profile_required=(config.json model-00001-of-00001.safetensors mtp.safetensors tokenizer.json chat_template.jinja)
+else
+  die "ingine is not installed (no server build in $BUILD or native/build-ampere). Run: bash $ROOT/setup.sh and choose 1 \
+(RTX 5090), or build by hand for an RTX 3090 / 40 series card: cd native && cmake --preset ampere && cmake --build --preset ampere"
+fi
 [[ -n "$profile_port" && -n "$profile_directory" ]] || die "Cannot read the serving profile $PROFILE. Run: bash $ROOT/setup.sh and choose 1."
 
 absolute() { if [[ -z "$1" || "$1" == /* ]]; then say "$1"; else say "$ROOT/$1"; fi; }
@@ -175,6 +188,12 @@ cmd_serve() {
   local extra=()
   read -r -a extra <<< "$INGINE_EXTRA_ARGS"
   cd "$ROOT"
+  if (( AMPERE )); then
+    args=(--host "$HOST" --port "$PORT")
+    if [[ -n "$INGINE_ABLATION" ]]; then args+=(--ablation "$INGINE_ABLATION" --model-id "$profile_model_id"); fi
+    if [[ -n "$INGINE_CTX" ]]; then export MAX_CTX="$INGINE_CTX"; fi
+    exec "$ROOT/start.sh" "$INGINE_MODEL_DIR" "${args[@]}" "${extra[@]}" "$@"
+  fi
   exec "$SERVER" "${args[@]}" "${extra[@]}" "$@"
 }
 
