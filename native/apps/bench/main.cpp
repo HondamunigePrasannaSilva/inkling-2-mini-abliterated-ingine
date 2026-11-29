@@ -140,7 +140,7 @@ int main(int argc, char** argv) {
   int max_ctx = 32768, tokens = 512, runs = 3, long_prompt = 0, forced_items = 0, forced_skip = 0, forced_free = -1;
   bool dense_fp8 = false, kv_fp8 = false, spec = false, embed_host = false;
   std::string experts = "checkpoint";
-  int prefill_chunk = 0;
+  int prefill_chunk = 0, kv_gpu_tokens = -1, draft_ctx = 65536, long_decode = 0;
   std::string dense = "bf16";
   std::string kv_cache;
   double spec_threshold = 0.8, temperature = 0.0;
@@ -161,6 +161,10 @@ int main(int argc, char** argv) {
   ap.option("--experts", "{checkpoint,nvfp4}", "routed experts: checkpoint or nvfp4 (layers 20-23 re-encoded)", &experts,
             {"checkpoint", "nvfp4"});
   ap.flag("--embed-host", "embedding table in pinned host memory", &embed_host);
+  ap.option("--draft-ctx", "", "positions the DSpark drafter attends to (its ring; default and most 65536; the output "
+            "does not depend on it)", &draft_ctx);
+  ap.option("--kv-gpu-tokens", "", "full-attention cache positions in GPU memory, the rest in host RAM (default: all)",
+            &kv_gpu_tokens);
   ap.option("--prefill-chunk", "", "prompt tokens per prefill step (default: the runtime's)", &prefill_chunk);
   ap.flag("--kv-fp8", "same as --kv-cache fp8", &kv_fp8);
   ap.option("--kv-cache", "{bf16,fp8,int8,k8v4,int4,fp4}", ingine::model::KV_CACHE_HELP,
@@ -171,6 +175,8 @@ int main(int argc, char** argv) {
             &spec_threshold);
   ap.option("--temperature", "", "", &temperature);
   ap.option("--long-prompt", "", "also time prefill of a synthetic prompt of N tokens", &long_prompt);
+  ap.option("--long-decode", "", "with --long-prompt: then decode N tokens greedily and time them (decode at depth)",
+            &long_decode);
   ap.option("--forced", "", "teacher-forced replay of the outputs in FILE (JSON lines {name, prompt, output})",
             &forced);
   ap.option("--forced-items", "", "replay at most N items of --forced", &forced_items);
@@ -195,6 +201,8 @@ int main(int argc, char** argv) {
     options.spec_threshold = float(spec_threshold);
     options.experts_nvfp4 = experts == "nvfp4";
     options.embed_host = embed_host;
+    options.kv_gpu_tokens = kv_gpu_tokens;
+    options.draft_ctx = draft_ctx;
     if (prefill_chunk > 0) options.prefill_chunk = prefill_chunk;
     auto gen = ingine::model::make_generator(options);
     const double load_s = std::chrono::duration<double>(Clock::now() - t0).count();
@@ -273,10 +281,13 @@ int main(int argc, char** argv) {
       ingine::model::Sampling greedy;
       greedy.temperature = 0.0f;
       const ingine::model::GenerateStats st =
-          gen->generate(ids, 1, greedy, {}, [](std::span<const int32_t>) { return true; });
+          gen->generate(ids, std::max(1, long_decode), greedy, {}, [](std::span<const int32_t>) { return true; });
       const double tok_s = double(ids.size()) / st.prefill_seconds;
       json += ", \"prefill\": {\"tokens\": " + std::to_string(ids.size()) + ", \"tok_s\": " + py_float(tok_s) + "}";
-      std::printf("prefill %zu tokens: %.0f tok/s\n", ids.size(), tok_s);
+      std::printf("prefill %zu tokens: %.0f tok/s (%.1f s)\n", ids.size(), tok_s, st.prefill_seconds);
+      if (long_decode > 1 && st.generated_tokens > 1)
+        std::printf("decode at depth %zu: %.1f tok/s over %d tokens\n", ids.size(),
+                    (st.generated_tokens - 1) / st.decode_seconds, st.generated_tokens);
       std::fflush(stdout);
     }
     std::printf("%s}\n", json.c_str());

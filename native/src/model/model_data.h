@@ -239,8 +239,12 @@ struct State {
   Tensor conv_k, conv_v;      // fp32 [48, 3, 1024] previous 3 key/value conv inputs (oldest first)
   Tensor conv_attn, conv_mlp; // fp32 [48, 3, H]
   int length = 0;             // tokens in the context (host copy; decode steps do not advance it)
+  // [Agent] Positions of each full-attention visit held in GPU memory; positions from here on live in pinned host RAM
+  // (the same pointers, read over PCIe; see SplitBuffer). max_ctx: all on the GPU.
+  int gpu_rows = 0;
 
   std::vector<DeviceBuffer> storage;
+  std::vector<SplitBuffer> split_storage;  // k_full and v_full when gpu_rows < max_ctx
 
   // per-visit views
   Tensor k_ring_at(int ring) const;

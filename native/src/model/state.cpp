@@ -4,6 +4,7 @@
 #include "core/device.h"
 #include "kernels/attn/attn.h"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace ingine::model {
@@ -35,12 +36,37 @@ static Tensor full_at(const Tensor& t, KvFormat kv, int max_ctx, int full) {
 Tensor State::k_full_at(int full) const { return full_at(k_full, kv, max_ctx, full); }
 Tensor State::v_full_at(int full) const { return full_at(v_full, kv, max_ctx, full); }
 
-State make_state(int max_ctx, KvFormat kv) {
+// [Agent] A full cache of NUM_FULL_VISITS slices of `stride` bytes whose first `device` bytes each are GPU memory and
+// the rest pinned host memory, zero-filled. A page that holds any of a slice's GPU bytes is GPU memory, so every
+// slice keeps at least its first `device` bytes there.
+struct SplitLayout {
+  std::size_t stride, device;
+};
+bool on_device(std::size_t first, std::size_t last, const void* ctx) {
+  const auto& l = *static_cast<const SplitLayout*>(ctx);
+  if (l.device == 0) return false;
+  if (l.device >= l.stride) return true;
+  for (std::size_t slice = first / l.stride; slice * l.stride <= last; ++slice)
+    if (std::max(first, slice * l.stride) < slice * l.stride + l.device) return true;
+  return false;
+}
+
+Tensor split_zeros(std::vector<SplitBuffer>& storage, std::size_t stride, std::size_t device, DType dt,
+                   std::initializer_list<std::int32_t> shape) {
+  const SplitLayout layout{stride, device};
+  storage.emplace_back(stride * NUM_FULL_VISITS, &on_device, &layout);
+  CUDA_CHECK(cudaMemset(storage.back().data(), 0, stride * NUM_FULL_VISITS));
+  return rm(storage.back().data(), dt, shape);
+}
+
+State make_state(int max_ctx, KvFormat kv, int gpu_rows) {
   // the attention kernel keeps positions in int32 and caps full caches at 2^30 rows
   if (max_ctx < 1 || max_ctx > (1 << 30)) throw std::invalid_argument("max_ctx must be in 1..2^30");
   State st;
   st.max_ctx = max_ctx;
   st.kv = kv;
+  st.gpu_rows = gpu_rows < 0 || gpu_rows > max_ctx ? max_ctx : gpu_rows;
+  const bool split = st.gpu_rows < max_ctx;
   const DType full = kv == KvFormat::fp8 ? DType::FP8_E4M3FN : DType::BF16;
   st.k_ring = zeros(st.storage, DType::BF16, {NUM_SLIDING_VISITS, WINDOW, KV_HEADS, HEAD_DIM});
   st.v_ring = zeros(st.storage, DType::BF16, {NUM_SLIDING_VISITS, WINDOW, KV_HEADS, HEAD_DIM});
@@ -49,8 +75,19 @@ State make_state(int max_ctx, KvFormat kv) {
   if (kernels::attn::low_bit(kv)) {  // [8 visits][blocks of 16 positions][8 heads][format bytes]
     const std::size_t kb = kernels::attn::cache_bytes(kv, max_ctx, false), vb = kernels::attn::cache_bytes(kv, max_ctx, true);
     if (kb > std::size_t(INT32_MAX) || vb > std::size_t(INT32_MAX)) throw std::invalid_argument("max_ctx too large for the cache format");
-    st.k_full = zeros(st.storage, DType::U8, {NUM_FULL_VISITS, std::int32_t(kb)});
-    st.v_full = zeros(st.storage, DType::U8, {NUM_FULL_VISITS, std::int32_t(vb)});
+    if (split) {
+      st.k_full = split_zeros(st.split_storage, kb, kernels::attn::cache_bytes(kv, st.gpu_rows, false), DType::U8,
+                              {NUM_FULL_VISITS, std::int32_t(kb)});
+      st.v_full = split_zeros(st.split_storage, vb, kernels::attn::cache_bytes(kv, st.gpu_rows, true), DType::U8,
+                              {NUM_FULL_VISITS, std::int32_t(vb)});
+    } else {
+      st.k_full = zeros(st.storage, DType::U8, {NUM_FULL_VISITS, std::int32_t(kb)});
+      st.v_full = zeros(st.storage, DType::U8, {NUM_FULL_VISITS, std::int32_t(vb)});
+    }
+  } else if (split) {
+    const std::size_t row = std::size_t(KV_DIM) * dtype_size(full);
+    for (Tensor* t : {&st.k_full, &st.v_full})
+      *t = split_zeros(st.split_storage, row * max_ctx, row * st.gpu_rows, full, {NUM_FULL_VISITS, max_ctx, KV_HEADS, HEAD_DIM});
   } else {
     st.k_full = zeros(st.storage, full, {NUM_FULL_VISITS, max_ctx, KV_HEADS, HEAD_DIM});
     st.v_full = zeros(st.storage, full, {NUM_FULL_VISITS, max_ctx, KV_HEADS, HEAD_DIM});

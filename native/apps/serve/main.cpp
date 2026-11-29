@@ -67,6 +67,7 @@ ingine::model::Sampling generation_defaults(const std::filesystem::path& model_d
 
 int main(int argc, char** argv) {
   std::string model_dir, host = "127.0.0.1", ablation, backend = "fast", model_id, log_level = "INFO";
+  int kv_gpu_tokens = -1, draft_ctx = 65536;
   int port = 8003, max_ctx = 65536, max_queue = 4, max_model_len = 0, park_host_mb = -1, prefill_chunk = 3072;
   bool engine = false, fake = false, dense_fp8 = false, kv_fp8 = false, spec = false, no_vision = false;
   bool embed_host = false;
@@ -114,6 +115,12 @@ int main(int argc, char** argv) {
             "prompt tokens per prefill step; its workspace is ~0.37 GB per 1024 tokens, so 1024 frees ~0.75 GB of "
             "context on a 24 GB card (default 3072)",
             &prefill_chunk);
+  ap.option("--draft-ctx", "", "positions the DSpark drafter attends to (its ring; default and most 65536; the output "
+            "does not depend on it)", &draft_ctx);
+  ap.option("--kv-gpu-tokens", "",
+            "positions of the full-attention caches kept in GPU memory; the rest of --max-ctx lives in pinned host RAM, "
+            "read over PCIe (longer context on small cards; decoding slows down past these positions; default: all)",
+            &kv_gpu_tokens);
   ap.flag("--embed-host", "keep the embedding table (0.86 GiB) in pinned host memory, read over PCIe", &embed_host);
   ap.flag("--no-vision", "text only: do not load the vision tower (saves 0.6 GB) and reject requests with images",
           &no_vision);
@@ -174,6 +181,8 @@ int main(int argc, char** argv) {
       options.prefill_chunk = prefill_chunk;
       options.embed_host = embed_host;
       options.experts_nvfp4 = experts == "nvfp4";
+      options.kv_gpu_tokens = kv_gpu_tokens;
+      options.draft_ctx = draft_ctx;
       generator = ingine::model::make_generator(options);
 #else
       log.critical("--engine: this ingine-serve was built without ingine_model (src/model)");

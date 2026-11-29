@@ -133,6 +133,8 @@ ingine-serve · inkling-2-mini · ready in 8.3 s
 | `--kv-cache F` | int8 below compute capability 8.9 (3090), fp8 from 8.9 (4090, 5090) | full-attention cache format: `int8` (8.13 bits per value), `fp8` (8), `k8v4` (6.06), `fp4` (4.5), `int4` (4.06), `bf16` (exact, 16). `--kv-fp8` = `--kv-cache fp8` |
 | `--dense F` | bf16 | dense weights (projections, wo, head): `bf16` (the checkpoint), `int8` or `fp8` (one byte plus a scale per row, quantized at load, about 1 GB less). `--dense-fp8` = `--dense fp8` |
 | `--experts F` | checkpoint | routed experts: `checkpoint` (NVFP4 in layers 0–19, MXFP8 in 20–23) or `nvfp4` (layers 20–23 re-encoded as NVFP4 at load, 1.9 GB less, lossy; for 16 GB cards) |
+| `--kv-gpu-tokens N` | all | positions of each full-attention cache kept in GPU memory; the rest of `--max-ctx` lives in pinned host RAM, read over PCIe (longer context on small cards; decoding slows down past these positions) |
+| `--draft-ctx N` | 65,536 | positions the DSpark drafter attends to (its ring); the output does not depend on it |
 | `--spec`, `--spec-threshold X` | off, 0.8 | DSpark speculative decoding: a drafter proposes up to 7 tokens and the model checks them all, so the output does not change |
 | `--prefill-chunk N` | 3072 | prompt tokens per prefill step; each 1,024 tokens of chunk need about 0.37 GB |
 | `--embed-host` | off | keep the embedding table (0.86 GiB) in pinned host RAM |
@@ -227,20 +229,22 @@ cards; `start.sh` sees the 16 GB and picks this profile:
 cd native && cmake --preset ampere && cmake --build --preset ampere && cd ..
 ./start.sh models/Inkling-2-Mini --ablation models/Inkling-2-Mini/inkling-2-mini-abliterated.safetensors
 # or, with the ingine command (it uses the build-ampere server and start.sh when there is no installer build):
-ingine start        # SPEC=0 ingine start: no drafter, 77,824 tokens
+ingine start                  # 262,144 tokens, the first 36,864 at full speed
+MAX_CTX=36864 ingine start    # everything on the GPU (and 8 GB of conversation parking instead of 4)
+SPEC=0 ingine start           # no drafter: 77,824 tokens at full speed, decoding 128 tokens/s
 ```
 
 ```
-ingine-serve · inkling-2-mini-abliterated · ready in 7.7 s
+ingine-serve · inkling-2-mini-abliterated · ready in 9.6 s
   gpu       NVIDIA GeForce RTX 4070 Ti SUPER (sm_89, 16.7 GB)
   weights   int8 dense · NVFP4 experts in every layer
-  context   36,864 tokens · KV k8v4 0.5 GB · prefill chunk 1024
-  drafter   DSpark, threshold 0.8
-  parking   8.1 GB host RAM · 11 conversations at full context
+  context   262,144 tokens · KV k8v4 3.3 GB (first 36,864 on the GPU, 2.8 GB in host RAM) · prefill chunk 1024
+  drafter   DSpark, threshold 0.8 · sees the last 32,768 tokens
+  parking   4.3 GB host RAM · 1 conversation at full context
   memory    16.7 GB of 16.7 GB in use
 ```
 
-| profile (all: INT8 dense, NVFP4 experts, k8v4 KV, chunk 1024) | context | decode chat / code | prefill 32K |
+| profile (all: INT8 dense, NVFP4 experts, k8v4 KV, chunk 1024) | full speed up to | decode chat / code | prefill 32K |
 |---|---:|---:|---:|
 | with the DSpark drafter (default) | 36,864 | **238.5 / 212.3** tokens/s | 4,408 tokens/s |
 | without (`SPEC=0`) | 77,824 | 128.5 / 128.5 tokens/s | 4,420 tokens/s |
@@ -248,6 +252,34 @@ ingine-serve · inkling-2-mini-abliterated · ready in 7.7 s
 Measured with `ingine-bench` (greedy, 512 tokens, 3 runs) on an RTX 4070 Ti Super at its stock 285 W, no desktop on
 the GPU. The limits were found with full-length prompts: 38,912 tokens fit with the drafter and 40,960 do not; 81,920
 fit without it and 98,304 do not. Prefill chunk 2048 does not fit beside the drafter at any useful context.
+
+### 256K context: the KV cache in host RAM
+
+The weights leave room for ~37K positions of the full-attention caches. `--kv-gpu-tokens N` keeps the first N
+positions of each cache in GPU memory and the rest in pinned host RAM, in one virtual address range whose 2 MiB pages
+are GPU or host memory (CUDA virtual memory management, `SplitBuffer` in `core/arena`): the kernels are unchanged and
+read the host pages over PCIe, so results are bit for bit those of an all-GPU cache (the golden test with
+`--kv-gpu-tokens 1024` gives the same 330 stages, top-1 0.964 and KL 5.860e-3). `--draft-ctx 32768` caps the
+drafter's ring (its drafts are verified, so the output does not depend on it); at 65,536 the prompt checkpoint no
+longer fits in the prefill scratch and takes 0.37 GB of its own.
+
+Every generated token reads the whole context, and PCIe 4.0 x16 moves ~25 GB/s against the card's ~500, so a
+conversation slows down as it grows past the GPU's positions (`ingine-bench --long-prompt N --long-decode 256`, the
+default profile):
+
+| context depth | decode | reading the prompt (tokens/s, whole prompt) |
+|---:|---:|---:|
+| up to 36,864 | 190–240 tokens/s | 4,400 |
+| 64,000 | 101.6 tokens/s | 2,663 (24 s) |
+| 128,000 | 43.1 tokens/s | 1,337 (96 s) |
+| 260,000 | 18.0 tokens/s | 635 (410 s) |
+
+Reading a long prompt in one go costs the most: the prefill attention reads the whole cache once per 128 query rows,
+and the GPU's L2 does not keep host memory (measured: 24 blocks reading the same 4 MiB of host memory move 24 times
+its bytes over PCIe), so the host part crosses PCIe 24 times per 1,024-token chunk. A conversation that grows turn by
+turn reads only its new tokens: a follow-up at 202K tokens started in 0.16 s. A 202,039-token prompt with two marked
+lines (300 and 11,000 of 12,000) took 241 s; the model named both words (apple, violet) and which comes later, but put
+violet on line 10,000: exact positions that deep are not reliable with these compressed weights and caches.
 
 **Closeness:** the golden test (`ingine-validate --dense int8 --embed-host --experts nvfp4`) passes: 330 stages, top-1
 0.964, mean KL 5.9e-3 (limits 0.950 and 1e-2). Layers 20–23 were trained in MXFP8, so their re-encoding is a real

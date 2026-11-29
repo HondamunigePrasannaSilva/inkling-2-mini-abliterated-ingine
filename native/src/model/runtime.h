@@ -44,7 +44,8 @@ Weights load_weights(const std::filesystem::path& model_dir, DenseFormat dense, 
 Layer load_layer(const std::filesystem::path& model_dir, int l, DenseFormat dense, cudaStream_t stream,
                  DeviceHeap& heap, bool experts_nvfp4 = false);
 Ablation load_ablation(const std::filesystem::path& path);  // empty path: Ablation.none()
-State make_state(int max_ctx, KvFormat kv);
+// gpu_rows: positions of each full-attention cache in GPU memory, the rest in pinned host RAM (negative: all on the GPU)
+State make_state(int max_ctx, KvFormat kv, int gpu_rows = -1);
 Buffers make_buffers(int m);
 
 // model.State.reset: ring_pos = -1, conv states = 0, length = 0 (caches keep their contents).

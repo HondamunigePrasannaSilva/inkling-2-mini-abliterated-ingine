@@ -74,6 +74,34 @@ private:
     std::vector<std::size_t> sizes_;
 };
 
+// [Agent] One virtual address range whose 2 MiB pages are GPU memory or pinned host memory: a page is GPU memory when
+// on_device(first, last) says so for its bytes [first, last]. Kernels address the whole range with ordinary pointers;
+// host pages are read and written over PCIe (~25 GB/s on PCIe 4.0 x16 instead of the card's ~500 GB/s). Used for KV
+// caches longer than the GPU holds: the positions read most often stay on the GPU, the rest live in host RAM.
+class SplitBuffer {
+public:
+    using Placement = bool (*)(std::size_t first, std::size_t last, const void* ctx);
+    SplitBuffer() noexcept = default;
+    SplitBuffer(std::size_t bytes, Placement on_device, const void* ctx);
+    ~SplitBuffer();
+    SplitBuffer(const SplitBuffer&)            = delete;
+    SplitBuffer& operator=(const SplitBuffer&) = delete;
+    SplitBuffer(SplitBuffer&& other) noexcept;
+    SplitBuffer& operator=(SplitBuffer&& other) noexcept;
+
+    void* data() const noexcept { return reinterpret_cast<void*>(base_); }
+    std::size_t device_bytes() const noexcept { return device_; }
+    std::size_t host_bytes() const noexcept { return host_; }
+
+private:
+    void release() noexcept;
+
+    std::uintptr_t base_ = 0;
+    std::size_t reserved_ = 0, device_ = 0, host_ = 0;
+    std::vector<unsigned long long> handles_;
+    std::vector<std::size_t> sizes_;
+};
+
 class DeviceArena {
 public:
     class Scope {

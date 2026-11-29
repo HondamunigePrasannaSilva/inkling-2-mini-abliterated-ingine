@@ -59,6 +59,7 @@ struct Args {
   std::string filter;
   bool generate = false;
   bool experts_nvfp4 = false, embed_host = false;  // --experts nvfp4, --embed-host (16 GB cards)
+  int kv_gpu_tokens = -1;                          // --kv-gpu-tokens: the rest of the full caches in host RAM
   bool spec = false;  // --generate / --path with DSpark speculative decoding
   int path_tokens = 0;        // --path N
   double tie_margin = 0.5;    // --tie-margin X
@@ -74,7 +75,7 @@ void usage() {
       "usage: ingine-validate [--model-dir DIR] [--ablation FILE] [--golden DIR] [--cases SUBSTR] [--generate [--spec]]\n"
       "                       [--path N [--spec] [--tie-margin X] [--max-gap-rate R]] [--max-kl X] [--max-mean-kl X]\n"
       "                       [--min-top1 F] [--dense bf16|fp8|int8]\n"
-      "                       [--experts checkpoint|nvfp4] [--embed-host]\n"
+      "                       [--experts checkpoint|nvfp4] [--embed-host] [--kv-gpu-tokens N]\n"
       "--cases takes comma-separated name substrings; --ablation defaults to <golden>/ablation.safetensors, the\n"
       "plain-projection file the goldens of the abliterated model were made with\n");
 }
@@ -303,6 +304,7 @@ int main(int argc, char** argv) {
     else if (k == "--dense") a.dense = val();
     else if (k == "--experts") a.experts_nvfp4 = val() == "nvfp4";
     else if (k == "--embed-host") a.embed_host = true;
+    else if (k == "--kv-gpu-tokens") a.kv_gpu_tokens = std::stoi(val());
     else {
       usage();
       return k == "--help" || k == "-h" ? 0 : 2;
@@ -343,6 +345,7 @@ int main(int argc, char** argv) {
                                                       : ingine::model::DenseFormat::bf16;
       opt.experts_nvfp4 = a.experts_nvfp4;
       opt.embed_host = a.embed_host;
+      opt.kv_gpu_tokens = a.kv_gpu_tokens;
       opt.max_ctx = manifest.value("max_ctx", 8192);
       opt.prefill_chunk = manifest.value("prefill_chunk", 2048);
       opt.spec = a.generate && a.spec;

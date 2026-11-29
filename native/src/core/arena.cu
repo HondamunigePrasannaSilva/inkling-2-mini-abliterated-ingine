@@ -5,6 +5,7 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <limits>
 #include <new>
@@ -218,6 +219,83 @@ void* DeviceHeap::alloc(std::size_t bytes, std::size_t align) {
     }
     off_ = end;
     return reinterpret_cast<void*>(base_ + off);
+}
+
+SplitBuffer::SplitBuffer(std::size_t bytes, Placement on_device, const void* ctx) {
+    if (bytes == 0) throw std::invalid_argument("SplitBuffer size must be nonzero");
+    CUdevice dev = 0;
+    cu_check(cuCtxGetDevice(&dev), "current device");
+    CUmemAllocationProp dprop{}, hprop{};
+    dprop.type = hprop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    dprop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    dprop.location.id   = int(dev);
+    hprop.location.type = CU_MEM_LOCATION_TYPE_HOST;
+    hprop.location.id   = 0;
+    std::size_t gd = 0, gh = 0;
+    cu_check(cuMemGetAllocationGranularity(&gd, &dprop, CU_MEM_ALLOC_GRANULARITY_MINIMUM), "granularity");
+    cu_check(cuMemGetAllocationGranularity(&gh, &hprop, CU_MEM_ALLOC_GRANULARITY_MINIMUM), "host granularity");
+    const std::size_t gran = std::max(gd, gh);
+    reserved_ = (bytes + gran - 1) / gran * gran;
+    CUdeviceptr p = 0;
+    cu_check(cuMemAddressReserve(&p, reserved_, gran, 0, 0), "address reserve");
+    base_ = std::uintptr_t(p);
+    try {
+        // runs of pages of one kind become one physical allocation each
+        for (std::size_t at = 0; at < reserved_;) {
+            const bool dev_page = on_device(at, std::min(at + gran, bytes) - 1, ctx);
+            std::size_t end = at + gran;
+            while (end < reserved_ && on_device(end, std::min(end + gran, bytes) - 1, ctx) == dev_page) end += gran;
+            const std::size_t size = end - at;
+            CUmemGenericAllocationHandle h = 0;
+            cu_check(cuMemCreate(&h, size, dev_page ? &dprop : &hprop, 0),
+                     dev_page ? "physical allocation" : "pinned host allocation");
+            if (CUresult r = cuMemMap(CUdeviceptr(base_ + at), size, 0, h, 0); r != CUDA_SUCCESS) {
+                cuMemRelease(h);
+                cu_check(r, "map");
+            }
+            handles_.push_back(h), sizes_.push_back(size);
+            (dev_page ? device_ : host_) += size;
+            at = end;
+        }
+        CUmemAccessDesc access{};
+        access.location = dprop.location;
+        access.flags    = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        cu_check(cuMemSetAccess(CUdeviceptr(base_), reserved_, &access, 1), "access");
+    } catch (...) {
+        release();
+        throw;
+    }
+}
+
+SplitBuffer::~SplitBuffer() { release(); }
+
+SplitBuffer::SplitBuffer(SplitBuffer&& o) noexcept
+    : base_(o.base_), reserved_(o.reserved_), device_(o.device_), host_(o.host_), handles_(std::move(o.handles_)),
+      sizes_(std::move(o.sizes_)) {
+    o.base_ = 0, o.reserved_ = o.device_ = o.host_ = 0;
+}
+
+SplitBuffer& SplitBuffer::operator=(SplitBuffer&& o) noexcept {
+    if (this == &o) return *this;
+    release();
+    base_ = o.base_, reserved_ = o.reserved_, device_ = o.device_, host_ = o.host_;
+    handles_ = std::move(o.handles_), sizes_ = std::move(o.sizes_);
+    o.base_ = 0, o.reserved_ = o.device_ = o.host_ = 0;
+    return *this;
+}
+
+void SplitBuffer::release() noexcept {
+    if (base_ == 0) return;
+    cudaDeviceSynchronize();  // no kernel or copy may still use what is unmapped below
+    std::size_t at = 0;
+    for (std::size_t i = 0; i < handles_.size(); ++i) {
+        cuMemUnmap(CUdeviceptr(base_ + at), sizes_[i]);
+        cuMemRelease(CUmemGenericAllocationHandle(handles_[i]));
+        at += sizes_[i];
+    }
+    cuMemAddressFree(CUdeviceptr(base_), reserved_);
+    handles_.clear(), sizes_.clear();
+    base_ = 0, reserved_ = device_ = host_ = 0;
 }
 
 DeviceArena::Scope::Scope(DeviceArena& arena) noexcept

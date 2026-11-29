@@ -143,6 +143,13 @@ struct RuntimeOptions {
   // [Agent] Re-encode the MXFP8 experts of layers 20-23 as NVFP4 at load, like layers 0-19 (1.9 GB less; lossy:
   // those layers were trained in MXFP8). With INT8 dense weights it fits the model on a 16 GB card.
   bool experts_nvfp4 = false;
+  // [Agent] Positions of each full-attention cache kept in GPU memory; the positions after them live in pinned host RAM
+  // and are read over PCIe (decoding slows down as a conversation grows past them). Negative: all of max_ctx on the GPU.
+  int kv_gpu_tokens = -1;
+  // [Agent] Slots of the drafter's global-layer ring (it attends to the last draft_ctx positions; at most 65536). Its
+  // drafts are verified, so a shorter ring changes acceptance over long contexts, never the output. With 32768 the
+  // prompt checkpoint fits in the prefill scratch at chunk 1024 instead of a buffer of its own (~0.37 GB on 16 GB cards).
+  int draft_ctx = 65536;
   float spec_threshold = 0.8f;
   // Conversation parking: pinned host memory (MiB) for the checkpoints and full-attention rows of conversations
   // displaced by another one, least recently used evicted; 0 disables; negative: max(two conversations at max_ctx,

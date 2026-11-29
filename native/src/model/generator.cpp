@@ -69,14 +69,26 @@ class EngineGenerator final : public Generator {
         {"weights", std::string(to_string(options_.dense)) + " dense" +
                         (options_.experts_nvfp4 ? " · NVFP4 experts in every layer" : "")},
         {"context", thousands(options_.max_ctx) + " tokens · KV " + to_string(options_.kv) + " " +
-                        gb(rt_.full_rows_bytes(options_.max_ctx)) + " · prefill chunk " + std::to_string(options_.prefill_chunk)},
-        {"drafter", drafter_ ? "DSpark, threshold " + trimmed(options_.spec_threshold) : "off"},
+                        gb(rt_.full_rows_bytes(options_.max_ctx)) + kv_split() + " · prefill chunk " +
+                        std::to_string(options_.prefill_chunk)},
+        {"drafter", drafter_ ? "DSpark, threshold " + trimmed(options_.spec_threshold) +
+                                   (drafter_->ctx() < options_.max_ctx ? " · sees the last " + thousands(drafter_->ctx()) + " tokens" : "")
+                             : "off"},
         {"parking", park_arena_ ? gb(park_arena_->size()) + " host RAM · " + parked_capacity() : "off"},
         {"memory", gb(total - free) + " of " + gb(total) + " in use"},
     };
   }
 
   bool supports_images() const override { return vision_ != nullptr; }
+
+  // " (first N tokens on the GPU, X GB in host RAM)" when the full caches spill into host memory, else empty
+  std::string kv_split() const {
+    const State& st = rt_.state();
+    if (st.split_storage.empty()) return "";
+    std::size_t host = 0;
+    for (const SplitBuffer& b : st.split_storage) host += b.host_bytes();
+    return " (first " + thousands(st.gpu_rows) + " on the GPU, " + gb(host) + " in host RAM)";
+  }
 
  private:
   EngineGenerator(const RuntimeOptions& options, std::unique_ptr<Runtime> runtime)
@@ -90,7 +102,9 @@ class EngineGenerator final : public Generator {
         host_token_(sizeof(std::int32_t)) {
     if (options.prefill_chunk < 1) throw std::invalid_argument("prefill_chunk must be positive");
     if (options.spec) {
-      drafter_ = std::make_unique<Drafter>(options.model_dir, rt_.weights(), options.max_ctx, rt_.stream());
+      if (options.draft_ctx < 2 * Drafter::BLOCK) throw std::invalid_argument("draft_ctx must be at least 16");
+      drafter_ = std::make_unique<Drafter>(options.model_dir, rt_.weights(), std::min(options.max_ctx, options.draft_ctx),
+                                           rt_.stream());
       drafter_->capture();
       spec_ = std::make_unique<SpecLoop>(rt_, *drafter_);
     }
@@ -419,7 +433,7 @@ class EngineGenerator final : public Generator {
   // how much the arena holds: whole conversations at max_ctx, or the longest one when it holds less than one
   std::string parked_capacity() const {
     const std::size_t one = park_layout(options_.max_ctx).bytes, size = park_arena_->size();
-    if (size >= one) return std::to_string(size / one) + " conversations at full context";
+    if (size >= one) return std::to_string(size / one) + (size / one == 1 ? " conversation" : " conversations") + " at full context";
     const std::size_t base = park_layout(1).bytes, per_token = (one - base) / std::max(options_.max_ctx - 1, 1);
     return "one conversation of up to " + thousands(long(size > base ? (size - base) / per_token : 0)) + " tokens";
   }

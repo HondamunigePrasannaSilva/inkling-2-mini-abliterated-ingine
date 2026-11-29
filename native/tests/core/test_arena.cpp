@@ -5,6 +5,7 @@
 #include "core/device.h"
 #include "core/tensor.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -145,6 +146,37 @@ void test_heap() {
     INGINE_CHECK(throws([&] { moved.alloc(0); }));
 }
 
+// [Agent] SplitBuffer: pages placed as the predicate says (here: the first 3 MiB of every 5 MiB slice on the GPU), the
+// whole range written and read back across the GPU/host boundaries, sizes reported, moves leave the source empty.
+bool first_3_of_5(std::size_t first, std::size_t last, const void*) {
+    constexpr std::size_t slice = std::size_t(5) << 20, device = std::size_t(3) << 20;
+    for (std::size_t s = first / slice; s * slice <= last; ++s)
+        if (std::max(first, s * slice) < s * slice + device) return true;
+    return false;
+}
+
+void test_split() {
+    const std::size_t bytes = std::size_t(15) << 20;  // three slices: GPU pages [0,8) and [10,14) MiB (a page holding any GPU byte)
+    ingine::SplitBuffer b(bytes, &first_3_of_5, nullptr);
+    INGINE_CHECK(b.data() != nullptr);
+    INGINE_CHECK(b.device_bytes() + b.host_bytes() == (std::size_t(16) << 20));  // 15 MiB rounded to 2 MiB pages
+    INGINE_CHECK(b.device_bytes() == (std::size_t(12) << 20) && b.host_bytes() == (std::size_t(4) << 20));
+    std::vector<std::uint8_t> src(bytes);
+    for (std::size_t i = 0; i < src.size(); ++i) src[i] = std::uint8_t(i * 131 + (i >> 20));
+    INGINE_TEST_CUDA(cudaMemcpy(b.data(), src.data(), bytes, cudaMemcpyHostToDevice));
+    DeviceBuffer d(bytes);
+    INGINE_TEST_CUDA(cudaMemcpy(d.p, b.data(), bytes, cudaMemcpyDeviceToDevice));  // a copy engine reads both kinds
+    std::vector<std::uint8_t> back(bytes);
+    INGINE_TEST_CUDA(cudaMemcpy(back.data(), d.p, bytes, cudaMemcpyDeviceToHost));
+    INGINE_CHECK(back == src);
+    INGINE_TEST_CUDA(cudaMemset(b.data(), 0, bytes));
+    ingine::SplitBuffer moved = std::move(b);
+    INGINE_CHECK(b.data() == nullptr && b.device_bytes() == 0 && moved.data() != nullptr);
+    INGINE_TEST_CUDA(cudaMemcpy(back.data(), moved.data(), bytes, cudaMemcpyDeviceToHost));
+    INGINE_CHECK(std::all_of(back.begin(), back.end(), [](std::uint8_t v) { return v == 0; }));
+    INGINE_CHECK(throws([] { ingine::SplitBuffer(0, &first_3_of_5, nullptr); }));
+}
+
 } // namespace
 
 int main() {
@@ -154,6 +186,7 @@ int main() {
     test_arena();
     test_buffers();
     test_heap();
+    test_split();
     std::printf("PASS core_arena\n");
     return 0;
 }

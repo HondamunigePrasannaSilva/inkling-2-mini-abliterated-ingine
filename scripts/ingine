@@ -38,10 +38,11 @@ Settings: environment variables, or shell assignments in $CONFIG (the environmen
                         with the model); set it empty (INGINE_ABLATION=) to serve the original model as inkling-2-mini
   HOST, PORT            bind address (default 127.0.0.1, 8003)
   INGINE_CTX            context length in tokens (default 262144; with the build-ampere server: start.sh's
-                        default for the GPU, e.g. 36864 on a 16 GB card)
+                        default for the GPU, e.g. 262144 on a 16 GB card, of which the first 36,864 run at
+                        full speed)
   INGINE_EXTRA_ARGS     extra server flags, split on whitespace (e.g. "--spec-threshold 0.7")
   INGINE_START_TIMEOUT  seconds start waits for /health (default 300)
-  SPEC                  0 turns the drafter off (build-ampere server only; a 16 GB card then holds 77,824 tokens)
+  SPEC                  0 turns the drafter off (build-ampere server only; a 16 GB card then keeps 77,824 tokens on the GPU)
 Relative paths are relative to \$ROOT ($ROOT).
 Profile: \$ROOT/runtime-manifest.json "serving" (FP8 dense weights, FP8 KV cache, speculative decoding), as
 written by the installer to \$ROOT/native/build-install/profile.env next to the server binary.
